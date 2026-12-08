@@ -12,7 +12,8 @@ A solução integra-se à stack de monitoramento do OpenShift, gerando alertas n
 * `kustomization.yaml`: Ponto de entrada para implantação via Kustomize.
 * `manifestos-rbac-cronjob.yaml`: Namespace `cert-monitor`, ServiceAccount, ClusterRole (apenas get/list em secrets/configmaps), ClusterRoleBinding e o CronJob (às 00:00 e às 12:00, `0 */12 * * *`, no fuso do kube-controller-manager, normalmente UTC).
 * `configmap-exclude.yaml`: Regex dos namespaces e dos nomes de recursos ignorados na varredura.
-* `pushgateway.yaml`: PersistentVolumeClaim, Deployment, Service, ServiceMonitor e NetworkPolicy do Pushgateway.
+* `pushgateway.yaml`: Pushgateway protegido: PersistentVolumeClaim, Deployment (Pushgateway + sidecar kube-rbac-proxy), ConfigMaps do proxy e da service CA, Service HTTPS, ServiceMonitor e NetworkPolicy.
+* `pushgateway-rbac.yaml`: ServiceAccounts e RBAC de menor privilégio do envio (CronJob) e da coleta (Prometheus).
 * `custom_alerts.yaml`: PrometheusRule com os alertas de expiração e de saúde do monitor.
 * `build-config.yaml`: ImageStream e BuildConfig para compilação nativa no cluster.
 * `tests/`: caderno de testes (`CADERNO-DE-TESTES.md`), explicação detalhada de cada teste (`DETALHAMENTO-DOS-TESTES.md`), script único `run.sh`, testes do playbook (`test_playbook.py`), das regras de alerta (`alertas.test.yaml`) e das consultas do dashboard (`dashboard_promql.py`).
@@ -60,6 +61,7 @@ O diretório [`grafana/`](grafana/README.md) traz um dashboard pronto para impor
 * Registry interno de imagens habilitado: o CronJob usa a imagem `image-registry.openshift-image-registry.svc:5000/cert-monitor/ansible-cert-monitor:latest`.
 * Permissão de cluster-admin para criar o Namespace, a ClusterRole e a ClusterRoleBinding.
 * StorageClass padrão no cluster para o PVC do Pushgateway, ou `storageClassName` definido no PVC em `pushgateway.yaml`.
+* Acesso do cluster ao `registry.redhat.io` (vem no pull secret global do OpenShift) para a imagem do kube-rbac-proxy.
 
 ## Como Configurar e Instalar no Cluster
 
@@ -74,6 +76,8 @@ oc -n openshift-monitoring patch configmap cluster-monitoring-config --type merg
 > Se o ConfigMap `cluster-monitoring-config` já tiver outras configurações, edite-o manualmente em vez de usar o patch acima.
 
 ### 2. Implantação da Infraestrutura via Kustomize
+Antes de aplicar, ajuste em `kustomization.yaml` (bloco `images`) a tag do kube-rbac-proxy para a versão do seu cluster: `oc version` mostra `Server Version: 4.N.x`, e a tag é `v4.N`.
+
 Execute o comando abaixo na raiz do diretório para aplicar todos os manifestos:
 
 ```bash
@@ -99,6 +103,7 @@ oc adm policy add-role-to-user view system:serviceaccount:openshift-monitoring:p
 
 * O label faz o Prometheus da plataforma (`openshift-monitoring`) passar a ler o ServiceMonitor e o PrometheusRule do namespace; o User Workload Monitoring deixa de monitorá-lo.
 * O `add-role-to-user view` dá ao Prometheus da plataforma (`prometheus-k8s`) permissão de leitura no namespace, necessária para descobrir o Pushgateway.
+* A coleta continua autenticada: o ServiceMonitor usa o token só de leitura da ServiceAccount `pushgateway-scraper`, válido tanto para o UWM quanto para a plataforma.
 * A NetworkPolicy do Pushgateway já libera a coleta a partir de `openshift-monitoring`; nenhum manifesto precisa mudar. O `oc apply -k .` não remove o label.
 
 > A Red Hat recomenda o User Workload Monitoring para namespaces de usuário. O label `openshift.io/cluster-monitoring` é destinado aos namespaces da plataforma, e usá-lo aqui foge do caminho suportado. As métricas passam a ocupar o Prometheus da plataforma, embora em volume pequeno.
@@ -148,14 +153,6 @@ Esses certificados são listados no log do Job pela task "Listar certificados fo
    ```
 3. **Confira se o último Job terminou com sucesso.** Se a varredura falhar (por exemplo, por uma regex inválida no ConfigMap de exclusão ou com o Pushgateway fora do ar), nada é enviado e as métricas anteriores permanecem. Nesse caso o `CertMonitorStale` dispara depois de 26 horas.
 
-## Considerações de Segurança
-* A ClusterRole concede `get/list` em **todos os Secrets do cluster**. Qualquer um com acesso ao token da ServiceAccount `cert-monitor-sa` consegue ler essas credenciais. Restrinja o acesso ao namespace `cert-monitor`: quem pode criar pods, editar o CronJob ou rodar `oc start-build` nesse namespace consegue executar código com essa ServiceAccount, e portanto ler todos os Secrets.
-* O playbook guarda apenas os blocos `BEGIN/END CERTIFICATE`; chaves privadas nunca são extraídas, e as tasks que manipulam conteúdo de Secrets usam `no_log: true`. A task de RFC 5280 não usa `no_log`, mas exibe apenas metadados e atributos que já constam nas métricas.
-* Os containers rodam sem privilégios: `runAsNonRoot`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]` e `seccompProfile: RuntimeDefault`.
-* O Pushgateway não tem autenticação; a NetworkPolicy limita o acesso ao pod do CronJob e aos namespaces de monitoramento. Quem conseguir criar pods com o label `app=cert-monitor` no namespace pode enviar métricas falsas ou vazias e, com isso, esconder alertas. É mais um motivo para restringir o namespace. O Pushgateway roda sem token de ServiceAccount (`automountServiceAccountToken: false`).
-* O repositório é verificado contra vazamento de segredos: o `tests/run.sh` (e, portanto, o CI) roda o gitleaks sobre todo o histórico do git e sobre os arquivos atuais (etapa S01), e o `.gitignore` bloqueia arquivos típicos de credenciais (`*.key`, `*.pem`, `*.crt`, `*.p12`, kubeconfig, `.env`, `*.token`). Nunca commite credenciais: se acontecer, revogue-as, porque elas continuam no histórico publicado.
-* A extração de PEM usa uma regex linear (só base64 entre `BEGIN` e `END`), para que um ConfigMap malicioso criado em qualquer namespace monitorado não trave a varredura.
-
 ## Considerações Operacionais
 * O Pushgateway grava as métricas a cada minuto no PersistentVolumeClaim `pushgateway-data` (1Gi, `ReadWriteOnce`) e as recarrega ao iniciar. Assim, as métricas e as marcações de renovação sobrevivem a reinícios e à recriação do pod (deploy, troca de nó, drain). Na pior hipótese, perde-se o último minuto antes de uma queda.
   * O PVC não define `storageClassName` e usa a StorageClass padrão do cluster. Se não houver uma padrão, o PVC fica `Pending` e o pod não sobe: defina `storageClassName` no PVC.
@@ -169,7 +166,7 @@ Depois de qualquer alteração, siga o [caderno de testes](tests/CADERNO-DE-TEST
 tests/run.sh
 ```
 
-Ele executa a varredura de segredos (gitleaks), yamllint, ansible-lint, kustomize, kubeconform e os testes de manifesto (`tests/test_manifestos.py`, persistência do Pushgateway); os testes do playbook (`tests/test_playbook.py`, que roda o playbook de verdade com recursos simulados e um Pushgateway local); os testes das regras de alerta (`tests/alertas.test.yaml`, via `promtool`), inclusive o cenário de renovação de certificado; e os testes das consultas do dashboard (sintaxe e resultado, via `promtool`). O caderno traz também o roteiro de validação no cluster, e o [detalhamento dos testes](tests/DETALHAMENTO-DOS-TESTES.md) explica cada caso: o risco coberto, como funciona e o que investigar quando falha.
+Ele executa a varredura de segredos (gitleaks), yamllint, ansible-lint, kustomize, kubeconform e os testes de manifesto (`tests/test_manifestos.py`: persistência, isolamento atrás do kube-rbac-proxy e RBAC de menor privilégio do Pushgateway); os testes do playbook (`tests/test_playbook.py`, que roda o playbook de verdade com recursos simulados e um Pushgateway local); os testes das regras de alerta (`tests/alertas.test.yaml`, via `promtool`), inclusive o cenário de renovação de certificado; e os testes das consultas do dashboard (sintaxe e resultado, via `promtool`). O caderno traz também o roteiro de validação no cluster, e o [detalhamento dos testes](tests/DETALHAMENTO-DOS-TESTES.md) explica cada caso: o risco coberto, como funciona e o que investigar quando falha.
 
 ## Como Remover
 Para desinstalar toda a solução, incluindo a imagem compilada e o PVC do Pushgateway (com as métricas guardadas), execute:
