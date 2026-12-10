@@ -6,10 +6,10 @@ Este documento explica **cada teste** do [caderno de testes](CADERNO-DE-TESTES.m
 1. [Visão geral da suíte](#1-visão-geral-da-suíte)
 2. [Como a suíte funciona por dentro](#2-como-a-suíte-funciona-por-dentro)
 3. [Segredos, lint e manifestos (S01, L01–L04)](#3-segredos-lint-e-manifestos-s01-l01l04)
-4. [Testes do playbook (P01–P30)](#4-testes-do-playbook-p01p30)
+4. [Testes do playbook (P01–P32)](#4-testes-do-playbook-p01p32)
 5. [Testes das regras de alerta (A01–A08)](#5-testes-das-regras-de-alerta-a01a08)
 6. [Testes do dashboard (D01–D02)](#6-testes-do-dashboard-d01d02)
-7. [Testes no cluster (C01–C13)](#7-testes-no-cluster-c01c13)
+7. [Testes no cluster (C01–C14)](#7-testes-no-cluster-c01c14)
 8. [Evidência de que os testes detectam regressões](#8-evidência-de-que-os-testes-detectam-regressões)
 9. [Como executar só uma parte e como adicionar testes](#9-como-executar-só-uma-parte-e-como-adicionar-testes)
 
@@ -20,11 +20,11 @@ Este documento explica **cada teste** do [caderno de testes](CADERNO-DE-TESTES.m
 | Camada | IDs | Ferramenta | Onde roda | O que garante |
 |---|---|---|---|---|
 | Segredos | S01 | gitleaks | Local e CI | Nenhuma senha, token ou chave no histórico do git nem nos arquivos atuais |
-| Lint e manifestos | L01–L04, M01–M02 | yamllint, ansible-lint, kustomize, kubeconform, `tests/test_manifestos.py` | Local e CI | Os arquivos são válidos, os manifestos são aceitos pela API e o Pushgateway persiste os dados |
-| Playbook | P01–P30 | `tests/test_playbook.py` (unittest + ansible-playbook) | Local e CI | A varredura extrai, filtra, analisa e envia as métricas corretamente |
+| Lint e manifestos | L01–L04, M01–M04 | yamllint, ansible-lint, kustomize, kubeconform, `tests/test_manifestos.py` | Local e CI | Os arquivos são válidos, os manifestos são aceitos pela API e o Pushgateway persiste os dados, fica isolado atrás do kube-rbac-proxy e tem RBAC de menor privilégio |
+| Playbook | P01–P32 | `tests/test_playbook.py` (unittest + ansible-playbook) | Local e CI | A varredura extrai, filtra, analisa e envia as métricas corretamente |
 | Regras de alerta | A01–A08 | `tests/alertas.test.yaml` (promtool) | Local e CI | Os alertas disparam, não disparam e **resolvem** nas condições certas |
 | Dashboard | D01–D02 | `tests/dashboard_promql.py` (promtool) | Local e CI | As consultas do dashboard são válidas e calculam a situação, os contadores e o verde por 24h corretamente |
-| Cluster | C01–C13 | `oc` + console | Manual, após deploy | Integração real: RBAC, NetworkPolicy, coleta, Alertmanager |
+| Cluster | C01–C14 | `oc` + console | Manual, após deploy | Integração real: RBAC, NetworkPolicy, coleta, Alertmanager |
 
 O ponto de entrada automatizado é `tests/run.sh`. Ele executa as camadas em ordem, continua mesmo se uma etapa falhar (para mostrar todos os problemas de uma vez) e termina com um resumo: etapas puladas por falta de ferramenta e etapas que falharam. O código de saída é diferente de zero se qualquer etapa falhar, e é isso que reprova o CI.
 
@@ -123,9 +123,30 @@ Complementa o `.gitignore`, que já impede versionar por engano arquivos típico
 - **Passa quando:** as duas condições valem.
 - **Se falhar:** volte a estratégia para `Recreate`. Para mais de uma réplica seria preciso outro desenho, porque cada Pushgateway guarda o próprio estado.
 
+### M03: Pushgateway só acessível pelo kube-rbac-proxy, com TLS e token
+- **Por que existe:** a proteção do Pushgateway depende de várias peças estarem ligadas corretamente. Basta uma desligada (o Pushgateway escutando em `0.0.0.0`, o Service apontando direto para ele, o ServiceMonitor em HTTP) para o envio voltar a aceitar qualquer um, sem nenhum erro aparente.
+- **Como funciona:** sobre a saída do `kubectl kustomize .`, verifica:
+  - Pushgateway escutando só em `127.0.0.1`, com imagem distroless e sem token: `automountServiceAccountToken: false` e o diretório do token montado **somente** no container do proxy;
+  - proxy com `--secure-listen-address`, certificado e chave TLS, `--config-file`, `--upstream` igual ao endereço local do Pushgateway e `--ignore-paths` restrito a `/-/healthy` e `/-/ready`;
+  - Service só com a porta do proxy e com o certificado da service CA no Secret que o proxy monta;
+  - NetworkPolicy só na porta do proxy;
+  - ServiceMonitor em HTTPS, com token de um Secret existente e CA de um ConfigMap com injeção da service CA;
+  - CronJob com `PUSHGATEWAY_URL` em HTTPS.
+- **Passa quando:** todas as ligações estão corretas.
+- **Se falhar:** a mensagem indica a peça. Atenção especial a "token montado fora do proxy" e a "Pushgateway escutando em …": são as duas que abrem o Pushgateway.
+
+### M04: RBAC de menor privilégio
+- **Por que existe:** o kube-rbac-proxy autoriza cada requisição com um SubjectAccessReview. Se uma Role ganhar `create`, `delete` ou `*`, ou o RBAC deixar de casar com o recurso configurado no proxy, o controle de acesso muda sem que nada quebre.
+- **Como funciona:**
+  - lê o `resourceAttributes` do ConfigMap do proxy (`services/metrics`, nome `pushgateway`) e soma os verbos que cada ServiceAccount recebe sobre esse recurso nas Roles/RoleBindings;
+  - exige exatamente `get` e `update` para a ServiceAccount do CronJob e só `get` para a do scraper (a dona do Secret de token do ServiceMonitor), sempre restrito ao nome `pushgateway`;
+  - exige que a ServiceAccount do pod do Pushgateway tenha **só** `system:auth-delegator`.
+- **Passa quando:** os verbos e papéis batem exatamente.
+- **Se falhar:** compare as Roles em `pushgateway-rbac.yaml` com o esperado. Lembre que o proxy mapeia `GET` → get, `PUT` → update, `POST` → create e `DELETE` → delete. O comportamento real do proxy é validado no cluster pelo C14.
+
 ---
 
-## 4. Testes do playbook (P01–P30)
+## 4. Testes do playbook (P01–P32)
 
 ### Cenário principal (P01–P16, P30)
 Os testes P01 a P16 e o P30 compartilham **uma única execução** do playbook (`CenarioPrincipal.setUpClass`), com um conjunto de recursos que exercita todos os caminhos ao mesmo tempo. Isso deixa a suíte rápida (cerca de 10 s no total). Se essa execução falhar, todos os testes do cenário aparecem como `ERROR: setUpClass`, com o fim do log do Ansible na mensagem.
@@ -336,6 +357,21 @@ Testam a detecção de renovação, que alimenta `cert_renewed_timestamp_seconds
 - **Passa quando:** o playbook termina com sucesso, o certificado é exportado e nada é marcado como renovado.
 - **Se falhar:** confira o `failed_when: false` da task "Ler o estado anterior no Pushgateway" e o tratamento de `estado_anterior.json` ausente.
 
+### Envio seguro (P31–P32)
+Testam o lado do CronJob na conversa com o kube-rbac-proxy. O Pushgateway falso registra os headers e pode servir HTTPS com um certificado emitido por uma CA de teste (`gerar_ca_e_servidor()`), como a service CA do OpenShift.
+
+#### P31: Token da ServiceAccount no envio
+- **Risco coberto:** sem o header `Authorization`, o proxy responde 401 e as métricas param de ser atualizadas. Se o token aparecesse no log, quem lê os logs do Job ganharia a identidade do CronJob, que lê todos os Secrets do cluster.
+- **Como funciona:** com um arquivo de token de teste (`PUSHGATEWAY_TOKEN_FILE`), confere o header no GET do estado e no PUT. Sem o arquivo (execução fora do cluster), confere que nenhum header é enviado.
+- **Passa quando:** `Bearer <token>` nas duas requisições (sem a quebra de linha do arquivo), nenhum header sem o arquivo e o token ausente do log.
+- **Se falhar:** confira `pushgateway_headers` e o `headers:` das duas tasks `uri`. Se o token apareceu no log, alguma das tasks perdeu o `no_log: true`.
+
+#### P32: TLS validado com a CA do serviço
+- **Risco coberto:** sem validar o certificado, o CronJob entregaria o token a qualquer serviço que se passasse pelo Pushgateway (*man-in-the-middle*).
+- **Como funciona:** o Pushgateway falso serve HTTPS com um certificado assinado pela CA "servico". O playbook roda uma vez com essa CA (`PUSHGATEWAY_CA_FILE`) e outra com uma CA diferente.
+- **Passa quando:** com a CA correta, o envio é normal; com a errada, o playbook falha **antes de qualquer requisição chegar ao servidor** (o token não sai da máquina); o token não aparece no log em nenhum dos casos.
+- **Se falhar:** se o caso da CA errada passou, a validação de certificado foi desligada (`validate_certs: false`) ou o `ca_path` deixou de ser usado. Os certificados de teste trazem as extensões exigidas pela verificação X.509 estrita do Python 3.13+ (*Authority/Subject Key Identifier*); se um teste novo falhar com "Missing Authority Key Identifier", é o certificado de teste, não o playbook.
+
 ---
 
 ## 5. Testes das regras de alerta (A01–A08)
@@ -411,7 +447,7 @@ Todos usam `evaluation_interval: 1m` e séries com uma amostra por minuto, como 
 
 ---
 
-## 7. Testes no cluster (C01–C13)
+## 7. Testes no cluster (C01–C14)
 
 Validam o que os testes automatizados não alcançam: a integração com o OpenShift real. Faça-os após cada deploy relevante (mudança de imagem, de manifestos ou de alertas).
 
@@ -425,11 +461,12 @@ Validam o que os testes automatizados não alcançam: a integração com o OpenS
 | C06 | **Sem séries concorrentes por posição.** Se o PUT parar de substituir o grupo, as séries de certificados renovados se acumulam e aparecem aqui. Equivale ao P19 em produção. | Confira o método de envio e se há outro job enviando para o mesmo grupo. |
 | C07 | **Regras carregadas.** As 5 regras aparecem sem erro de avaliação. | `oc get prometheusrule -n cert-monitor -o yaml` e os logs do Thanos Ruler/Prometheus do UWM. |
 | C08 | **Renovação ponta a ponta.** O cenário que originou estes testes: o alerta dispara com um certificado de 10 dias e **resolve** depois da troca por um de 400 dias e de uma nova varredura. Integra P19 + A03 + Alertmanager. Depois da renovação, deve aparecer também `cert_renewed_timestamp_seconds`, o alerta `CertificateRenewed` deve ficar ativo e a linha deve ficar verde (✔ Renovado) no dashboard, o que integra P25 + A08 + D02. | Se o alerta não resolve: veja C06 (séries acumuladas), confira se o Job da renovação terminou e procure outras cópias com `cert_not_after_timestamp_seconds{subject_cn="teste-renovacao"}`. |
-| C09 | **NetworkPolicy bloqueia pods externos.** Um pod do namespace `default` não deve alcançar o Pushgateway; se alcançasse, poderia enviar métricas falsas ou vazias. | Rede do cluster sem suporte a NetworkPolicy, ou policy alterada. |
-| C10 | **Pushgateway sem token de ServiceAccount.** O diretório do token não deve existir no container. | `automountServiceAccountToken` removido ou no lugar errado do manifesto. |
+| C09 | **NetworkPolicy bloqueia pods externos.** Um pod do namespace `default` não deve alcançar a porta 9092 do proxy. É uma camada extra: mesmo alcançando, ele precisaria de um token autorizado (C14). | Rede do cluster sem suporte a NetworkPolicy, ou policy alterada. |
+| C10 | **Token só no proxy.** O container do Pushgateway só monta `/data`; o do kube-rbac-proxy monta o token. Como a imagem distroless não tem `ls`, a verificação é pela especificação do pod. | Token no Pushgateway: `automountServiceAccountToken` removido ou volume `token-proxy` montado no container errado (veja o M03). |
 | C11 | **Secrets ignorados por tipo.** Tokens de ServiceAccount, `dockercfg`, `dockerconfigjson` e releases do Helm não devem gerar séries. É o único filtro aplicado no servidor (`field_selectors`) e, por isso, não pode ser testado sem cluster. | Confira `secret_types_ignorados` e o `field_selectors` da task "Buscar os Secrets do cluster". |
 | C12 | **Dashboard no Grafana real.** Importação com o datasource do Thanos Querier: todos os painéis carregam, o filtro Namespace lista os namespaces e os números do resumo batem com as métricas de C05. Valida o que o D01/D02 não alcança: autenticação, labels extras do scrape e renderização. | Painel com erro de permissão: a ServiceAccount do datasource não tem `cluster-monitoring-view`. Tabela com colunas a mais ou vazias: confira as transformações *Merge*/*Filter fields by name* e os labels reais com Explore. |
 | C13 | **Persistência real do Pushgateway.** PVC `Bound` e, depois de apagar o pod, as métricas e as marcações de renovação continuam disponíveis sem esperar a próxima varredura. Valida o que o M01/M02 não alcança: StorageClass, permissão de escrita no volume com o UID aleatório do OpenShift e recarga do arquivo. | PVC `Pending`: não há StorageClass padrão; defina `storageClassName`. Pod em `CrashLoopBackOff` com erro de escrita em `/data`: confira o `fsGroup` atribuído pela SCC. Pod novo preso em `ContainerCreating` com *Multi-Attach*: veja o M02. |
+| C14 | **Autenticação e autorização reais do kube-rbac-proxy.** 401 sem token; com o token do scraper, 200 na coleta e 403 no PUT; com o token do CronJob, 200 no GET do estado e 403 no DELETE. Valida o que não roda localmente: TokenReview, SubjectAccessReview e o mapeamento de método HTTP para verbo. | 200 sem token: o Service ou o Pushgateway ficaram expostos sem o proxy (veja o M03). 403 para o CronJob no GET/PUT: confira as RoleBindings e o `resourceAttributes` (M04). Pod do proxy em `CrashLoopBackOff`: o Secret `pushgateway-tls` ainda não foi gerado (anotação do Service) ou a imagem do kube-rbac-proxy não foi baixada: confira o `newName`/`digest` do `kustomization.yaml` (README, passo 2.1). |
 
 ---
 
@@ -447,6 +484,11 @@ Ao criar cada parte da suíte, defeitos reais foram introduzidos numa cópia do 
 | Métrica de únicos calculada sobre as entradas (`lista_certificados` no lugar de `pems_unicos`) | P30 |
 | Pushgateway voltando para `emptyDir` | M01 |
 | Estratégia do Deployment trocada para `RollingUpdate` com o PVC | M02 |
+| Header de autorização removido das chamadas ao Pushgateway | P31 |
+| Validação TLS desligada (`validate_certs: false`) | P32 (caso da CA errada) |
+| Pushgateway escutando em `0.0.0.0` | M03 |
+| Imagem do Pushgateway com shell (não distroless) | M03 |
+| `delete` acrescentado à Role de escrita | M04 |
 | Marcações de renovação não reenviadas nas varreduras seguintes | P28 |
 | Token falso no formato do GitHub num arquivo novo (cópia temporária do projeto) | S01 (`leaks found: 1`, valor mascarado) |
 | Prioridade da coluna Situação invertida (expirado/≤ 30 antes de renovado) | D02 (o caso `renovado_curto` foi incluído justamente porque, sem ele, esse defeito passava) |

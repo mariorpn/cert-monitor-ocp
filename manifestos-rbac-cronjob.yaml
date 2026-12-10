@@ -60,7 +60,7 @@ spec:
             imagePullPolicy: Always
             env:
             - name: PUSHGATEWAY_URL
-              value: "http://pushgateway.cert-monitor.svc.cluster.local:9091"
+              value: "https://pushgateway.cert-monitor.svc:9092"
             # Certificados fora da RFC 5280 (CN > 64 bytes, número de série não positivo) são analisados normalmente,
             # mas o cryptography emite avisos crus no stderr. Eles são silenciados porque o playbook já lista
             # esses certificados na task "Listar certificados fora dos limites da RFC 5280".

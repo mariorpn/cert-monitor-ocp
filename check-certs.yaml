@@ -4,7 +4,13 @@
   gather_facts: false
 
   vars:
-    pushgateway_url: "{{ lookup('env', 'PUSHGATEWAY_URL') | default('http://pushgateway.cert-monitor.svc.cluster.local:9091', true) }}"
+    # O Pushgateway fica atrás do kube-rbac-proxy: HTTPS (service CA do OpenShift) e token de ServiceAccount autorizado
+    pushgateway_url: "{{ lookup('env', 'PUSHGATEWAY_URL') | default('https://pushgateway.cert-monitor.svc:9092', true) }}"
+    # Token da ServiceAccount do pod e CA da service CA, que o OpenShift injeta no mesmo volume do token.
+    # Sem o arquivo de token, nenhum header é enviado; sem o arquivo da CA, vale a CA do sistema.
+    pushgateway_token_file: "{{ lookup('env', 'PUSHGATEWAY_TOKEN_FILE') | default('/var/run/secrets/kubernetes.io/serviceaccount/token', true) }}"
+    pushgateway_ca_file: "{{ lookup('env', 'PUSHGATEWAY_CA_FILE') | default('/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt', true) }}"
+    pushgateway_headers: "{{ {'Authorization': 'Bearer ' ~ (lookup('file', pushgateway_token_file) | trim)} if pushgateway_token_file is file else {} }}"
     # Tipos de Secret que nunca carregam certificados de interesse (ou são grandes demais para trazer à toa)
     secret_types_ignorados:
       - kubernetes.io/service-account-token
@@ -158,6 +164,8 @@
     - name: Ler o estado anterior no Pushgateway
       ansible.builtin.uri:
         url: "{{ pushgateway_url }}/api/v1/metrics"
+        headers: "{{ pushgateway_headers }}"
+        ca_path: "{{ pushgateway_ca_file if pushgateway_ca_file is file else omit }}"
         timeout: 30
       register: estado_anterior
       failed_when: false
@@ -264,9 +272,13 @@
       no_log: true
 
     # PUT substitui o grupo inteiro: certificados removidos do cluster somem do Pushgateway.
+    # no_log: o header leva o token da ServiceAccount.
     - name: Enviar métricas para o Pushgateway
       ansible.builtin.uri:
         url: "{{ pushgateway_url }}/metrics/job/cert_monitor"
         method: PUT
         body: "{{ prometheus_payload }}"
+        headers: "{{ pushgateway_headers }}"
+        ca_path: "{{ pushgateway_ca_file if pushgateway_ca_file is file else omit }}"
         status_code: [200, 202]
+      no_log: true

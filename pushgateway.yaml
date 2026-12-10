@@ -14,6 +14,36 @@ spec:
     requests:
       storage: 1Gi
 ---
+# Autorização do kube-rbac-proxy: toda requisição vira um SubjectAccessReview sobre este recurso, com o verbo
+# derivado do método HTTP (GET=get, PUT=update, POST=create, DELETE=delete). Ver pushgateway-rbac.yaml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pushgateway-kube-rbac-proxy
+  namespace: cert-monitor
+  labels:
+    app: pushgateway
+data:
+  config.yaml: |
+    authorization:
+      resourceAttributes:
+        namespace: cert-monitor
+        apiVersion: v1
+        resource: services
+        subresource: metrics
+        name: pushgateway
+---
+# CA da service CA do OpenShift, injetada pela plataforma; usada pelo ServiceMonitor para validar o TLS
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pushgateway-service-ca
+  namespace: cert-monitor
+  labels:
+    app: pushgateway
+  annotations:
+    service.beta.openshift.io/inject-cabundle: "true"
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,26 +64,19 @@ spec:
       labels:
         app: pushgateway
     spec:
-      # O Pushgateway não acessa a API do Kubernetes
+      serviceAccountName: pushgateway
+      # Nenhum token automático; só o kube-rbac-proxy recebe um, pelo volume "token-proxy"
       automountServiceAccountToken: false
       containers:
       - name: pushgateway
-        image: quay.io/prometheus/pushgateway:v1.11.5
+        # Variante distroless: sem shell nem utilitários dentro do container
+        image: quay.io/prometheus/pushgateway:v1.11.5-distroless
         args:
+        # Só localhost: todo acesso externo passa pelo kube-rbac-proxy (autenticação, autorização e TLS)
+        - --web.listen-address=127.0.0.1:9091
         # Grava as métricas no PVC a cada minuto e as recarrega ao iniciar
         - --persistence.file=/data/metrics
         - --persistence.interval=1m
-        ports:
-        - containerPort: 9091
-          name: metrics
-        readinessProbe:
-          httpGet:
-            path: /-/ready
-            port: metrics
-        livenessProbe:
-          httpGet:
-            path: /-/healthy
-            port: metrics
         resources:
           limits:
             memory: "128Mi"
@@ -71,10 +94,83 @@ spec:
         volumeMounts:
         - name: data
           mountPath: /data
+      - name: kube-rbac-proxy
+        # Nome lógico: a imagem e a tag ficam no kustomization.yaml (images)
+        image: kube-rbac-proxy
+        args:
+        - --secure-listen-address=0.0.0.0:9092
+        - --upstream=http://127.0.0.1:9091/
+        - --config-file=/etc/kube-rbac-proxy/config.yaml
+        - --tls-cert-file=/etc/tls/private/tls.crt
+        - --tls-private-key-file=/etc/tls/private/tls.key
+        - --tls-min-version=VersionTLS12
+        # Probes do kubelet passam sem autenticação; todo o resto exige token autorizado
+        - --ignore-paths=/-/healthy,/-/ready
+        ports:
+        - containerPort: 9092
+          name: https
+        readinessProbe:
+          httpGet:
+            path: /-/ready
+            port: https
+            scheme: HTTPS
+        livenessProbe:
+          httpGet:
+            path: /-/healthy
+            port: https
+            scheme: HTTPS
+        resources:
+          limits:
+            memory: "64Mi"
+            cpu: "50m"
+          requests:
+            memory: "20Mi"
+            cpu: "10m"
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+        - name: token-proxy
+          mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
+        - name: config-proxy
+          mountPath: /etc/kube-rbac-proxy
+          readOnly: true
+        - name: tls
+          mountPath: /etc/tls/private
+          readOnly: true
       volumes:
       - name: data
         persistentVolumeClaim:
           claimName: pushgateway-data
+      # Token da SA pushgateway (system:auth-delegator) para o proxy validar tokens e permissões
+      - name: token-proxy
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: token
+              expirationSeconds: 3600
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+              - key: ca.crt
+                path: ca.crt
+          - downwardAPI:
+              items:
+              - path: namespace
+                fieldRef:
+                  fieldPath: metadata.namespace
+      - name: config-proxy
+        configMap:
+          name: pushgateway-kube-rbac-proxy
+      # Certificado emitido pela service CA do OpenShift (anotação no Service)
+      - name: tls
+        secret:
+          secretName: pushgateway-tls
 ---
 apiVersion: v1
 kind: Service
@@ -83,14 +179,18 @@ metadata:
   namespace: cert-monitor
   labels:
     app: pushgateway
+  annotations:
+    service.beta.openshift.io/serving-cert-secret-name: pushgateway-tls
 spec:
   selector:
     app: pushgateway
   ports:
-  - port: 9091
-    targetPort: metrics
-    name: metrics
+  - port: 9092
+    targetPort: https
+    name: https
 ---
+# Coleta por HTTPS com o token só de leitura da SA pushgateway-scraper. O UWM não permite referências a arquivos
+# no ServiceMonitor, por isso o token vem de um Secret e a CA de um ConfigMap.
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -101,12 +201,25 @@ spec:
     matchLabels:
       app: pushgateway
   endpoints:
-  - port: metrics
+  - port: https
+    scheme: https
     path: /metrics
     interval: 30s
     honorLabels: true
+    authorization:
+      type: Bearer
+      credentials:
+        name: pushgateway-scraper-token
+        key: token
+    tlsConfig:
+      ca:
+        configMap:
+          name: pushgateway-service-ca
+          key: service-ca.crt
+      serverName: pushgateway.cert-monitor.svc
 ---
-# Só o CronJob pode enviar métricas e só o Prometheus da plataforma/user workload pode coletá-las
+# Rede: só o CronJob e o Prometheus da plataforma/user workload chegam ao proxy. Autenticação e autorização
+# ficam a cargo do kube-rbac-proxy.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -130,5 +243,5 @@ spec:
         matchLabels:
           kubernetes.io/metadata.name: openshift-user-workload-monitoring
     ports:
-    - port: 9091
+    - port: 9092
       protocol: TCP

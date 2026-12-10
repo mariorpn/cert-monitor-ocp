@@ -11,7 +11,7 @@ O que cada teste cobre, como funciona e o que investigar quando falha está em [
 tests/run.sh
 ```
 
-Requisitos locais: `python3` com `ansible-core`, `cryptography` e PyYAML (`pip install -r requirements.txt yamllint ansible-lint`), as collections (`ansible-galaxy collection install -r requirements.yml`), `kubectl`. Opcionais: `kubeconform` (sem ele a etapa L04 é pulada) e `promtool`, ou então `podman`/`docker`, que usam a imagem `prom/prometheus` (sem nenhum deles, as etapas A01–A08 e D01–D02 são puladas), e `gitleaks` ou `podman`/`docker` para a etapa S01.
+Requisitos locais: `python3` com `ansible-core`, `cryptography` e PyYAML (`pip install -r requirements.txt yamllint ansible-lint`), as collections (`ansible-galaxy collection install -r requirements.yml`), `kubectl`. Opcionais: `kubeconform`, `promtool` e `gitleaks`. Na falta de cada um, o `run.sh` usa a imagem oficial correspondente via `podman` ou `docker` (`ghcr.io/yannh/kubeconform`, `prom/prometheus`, `ghcr.io/gitleaks/gitleaks`). Sem nenhum container runtime, as etapas L04, A01–A08, D01–D02 e S01 são puladas com aviso.
 
 Resultado esperado: `Todas as etapas executadas passaram.` e, no CI, nenhuma etapa pulada.
 
@@ -25,6 +25,8 @@ Resultado esperado: `Todas as etapas executadas passaram.` e, no CI, nenhuma eta
 | L04 | `kubeconform -strict` (com schemas de CRDs) | Todos os recursos válidos |
 | M01 | Persistência do Pushgateway (`tests/test_manifestos.py`) | O arquivo de `--persistence.file` fica num volume montado que vem de um PVC declarado no kustomize, no mesmo namespace e com tamanho definido |
 | M02 | Estratégia do Deployment com volume `ReadWriteOnce` | `strategy: Recreate` e 1 réplica |
+| M03 | Isolamento do Pushgateway | Pushgateway só em `127.0.0.1` e com imagem distroless; token montado só no proxy; proxy com TLS, config de autorização e upstream local; Service e NetworkPolicy só na porta HTTPS do proxy; ServiceMonitor com HTTPS, token de Secret e CA da service CA; CronJob enviando por HTTPS |
+| M04 | RBAC de menor privilégio | CronJob: só `get` e `update`; scraper: só `get`; ninguém com `create`/`delete`; SA do proxy só com `system:auth-delegator`; recurso das Roles igual ao `resourceAttributes` do proxy |
 
 ### Playbook (`tests/test_playbook.py`)
 O playbook roda de verdade, sem cluster: os recursos são injetados e um servidor HTTP local faz o papel do Pushgateway.
@@ -60,6 +62,8 @@ O playbook roda de verdade, sem cluster: os recursos são injetados e um servido
 | P27 | Bundle reordenado | Não é renovação |
 | P28 | Marcação nas varreduras seguintes | Mantida com o horário original por até 7 dias e descartada depois disso |
 | P29 | Estado anterior indisponível (HTTP 500) | Varredura e envio normais, sem marcar renovações |
+| P31 | Token da ServiceAccount no envio | GET e PUT com `Authorization: Bearer <token>`; sem arquivo de token, nenhum header; o token nunca aparece no log |
+| P32 | TLS validado com a CA do serviço | Com a CA correta, envio normal; com outra CA, o playbook falha e nada é enviado; o token nunca aparece no log |
 | P30 | Certificados únicos e resumo da varredura | `cert_monitor_unique_certificates` = certificados distintos; o log traz Secrets/ConfigMaps lidos, ignorados por namespace e por nome, entradas, únicos, erros e renovações com as contagens corretas |
 
 ### Regras de alerta (`tests/alertas.test.yaml`, via `promtool test rules`)
@@ -94,11 +98,12 @@ Faça logo após o deploy. Use `NS=cert-monitor`.
 | C06 | Observe → Metrics: `count by (cert_namespace,tipo,name,key,indice) (cert_not_after_timestamp_seconds) > 1` | Vazio (nenhuma posição com dois certificados ao mesmo tempo) |
 | C07 | Observe → Alerting → Alerting rules, filtro `cert-monitor` | As 5 regras carregadas, sem erro |
 | C08 | **Renovação ponta a ponta.** Veja o roteiro abaixo | O alerta dispara e resolve depois da renovação |
-| C09 | NetworkPolicy: `oc run np-teste -n default --rm -i --restart=Never --image=registry.access.redhat.com/ubi9/ubi-minimal -- curl -s -m 5 http://pushgateway.cert-monitor.svc:9091/-/ready; echo rc=$?` | Falha por timeout (rc ≠ 0): pods de fora não alcançam o Pushgateway |
-| C10 | Token do Pushgateway: `oc exec -n $NS deploy/pushgateway -- ls /var/run/secrets/kubernetes.io/serviceaccount` | `No such file or directory` |
+| C09 | NetworkPolicy: `oc run np-teste -n default --rm -i --restart=Never --image=registry.access.redhat.com/ubi9/ubi-minimal -- curl -sk -m 5 https://pushgateway.cert-monitor.svc:9092/-/ready; echo rc=$?` | Falha por timeout (rc ≠ 0): pods de fora não alcançam o Pushgateway |
+| C10 | Token só no proxy: `oc get pod -n $NS -l app=pushgateway -o jsonpath='{range .items[0].spec.containers[*]}{.name}{": "}{.volumeMounts[*].mountPath}{"\n"}{end}'` | `pushgateway: /data` (sem token); `kube-rbac-proxy:` inclui `/var/run/secrets/kubernetes.io/serviceaccount` |
 | C11 | Secrets ignorados por tipo: `oc logs job/$JOB -n $NS` não deve mencionar secrets `kubernetes.io/service-account-token`, `dockercfg`, `dockerconfigjson` ou `helm.sh/release.v1`; e `cert_not_after_timestamp_seconds{name=~"builder-dockercfg.*\|.*-token-.*"}` deve estar vazio | Nenhuma série desses tipos |
 | C12 | Dashboard: importe `grafana/cert-monitor-dashboard.json` seguindo `grafana/README.md` | Todos os painéis carregam sem erro; o filtro Namespace lista os namespaces monitorados; os números do resumo batem com C05 |
 | C13 | Persistência do Pushgateway: `oc get pvc pushgateway-data -n $NS` e, depois de uma varredura, `oc delete pod -n $NS -l app=pushgateway` | PVC `Bound`; o pod novo sobe sozinho e, em Observe → Metrics, `cert_monitor_certificates` e `cert_renewed_timestamp_seconds` continuam presentes logo após o restart, sem esperar a próxima varredura; `CertMonitorAbsent` não dispara |
+| C14 | Autenticação e autorização do Pushgateway: siga o roteiro C14 abaixo | 401 sem token; 200 na coleta com o token do scraper e 403 no PUT; 200 no GET do estado com o token do CronJob e 403 no DELETE; alvo `up` em Observe → Targets |
 
 ### Roteiro C08: renovação ponta a ponta
 ```bash
@@ -129,7 +134,25 @@ oc delete namespace $T; rm -f /tmp/t.key /tmp/t.crt
 JOB=teste-$(date +%s); oc create job --from=cronjob/cert-monitor-cron $JOB -n $NS
 ```
 
+### Roteiro C14: autenticação e autorização do Pushgateway
+Roda curl de dentro do namespace (o pod de teste recebe o label `app=cert-monitor`, para passar pela NetworkPolicy) e valida o TLS com a service CA, que o OpenShift monta no pod.
+```bash
+NS=cert-monitor; URL=https://pushgateway.cert-monitor.svc:9092
+SCRAPER=$(oc get secret pushgateway-scraper-token -n $NS -o jsonpath='{.data.token}' | base64 -d)
+CRON=$(oc create token cert-monitor-sa -n $NS --duration=10m)
+oc run c14 -n $NS --rm -i --restart=Never --labels=app=cert-monitor \
+  --image=registry.access.redhat.com/ubi9/ubi-minimal --env=URL=$URL --env=SCRAPER=$SCRAPER --env=CRON=$CRON -- bash -c '
+  CA=/var/run/secrets/kubernetes.io/serviceaccount/service-ca.crt
+  c() { curl -s --cacert $CA -o /dev/null -w "%{http_code}" "$@"; }
+  echo "sem token, PUT:        $(c -X PUT --data-binary "x 1" $URL/metrics/job/teste)   (esperado 401)"
+  echo "scraper, GET /metrics: $(c -H "Authorization: Bearer $SCRAPER" $URL/metrics)   (esperado 200)"
+  echo "scraper, PUT:          $(c -H "Authorization: Bearer $SCRAPER" -X PUT --data-binary "x 1" $URL/metrics/job/teste)   (esperado 403)"
+  echo "CronJob, GET estado:   $(c -H "Authorization: Bearer $CRON" $URL/api/v1/metrics)   (esperado 200)"
+  echo "CronJob, DELETE:       $(c -H "Authorization: Bearer $CRON" -X DELETE $URL/metrics/job/cert_monitor)   (esperado 403)"'
+```
+Esperado: os cinco códigos acima. Além disso, o Job manual (C03) envia normalmente e, em Observe → Targets, o alvo `pushgateway-monitor` está `up`. Os tokens passam pelo ambiente de um pod temporário, removido no fim (`--rm`).
+
 ## 3. Registro de execuções
-| Data | Commit / alteração | Automatizado | Cluster (C01–C13) | Responsável | Observações |
+| Data | Commit / alteração | Automatizado | Cluster (C01–C14) | Responsável | Observações |
 |---|---|---|---|---|---|
 | | | | | | |

@@ -61,7 +61,7 @@ O diretório [`grafana/`](grafana/README.md) traz um dashboard pronto para impor
 * Registry interno de imagens habilitado: o CronJob usa a imagem `image-registry.openshift-image-registry.svc:5000/cert-monitor/ansible-cert-monitor:latest`.
 * Permissão de cluster-admin para criar o Namespace, a ClusterRole e a ClusterRoleBinding.
 * StorageClass padrão no cluster para o PVC do Pushgateway, ou `storageClassName` definido no PVC em `pushgateway.yaml`.
-* Acesso do cluster ao `registry.redhat.io` (vem no pull secret global do OpenShift) para a imagem do kube-rbac-proxy.
+* Imagem do kube-rbac-proxy: é a mesma do release do próprio cluster (passo 2.1), sem acesso extra a registries.
 
 ## Como Configurar e Instalar no Cluster
 
@@ -76,8 +76,36 @@ oc -n openshift-monitoring patch configmap cluster-monitoring-config --type merg
 > Se o ConfigMap `cluster-monitoring-config` já tiver outras configurações, edite-o manualmente em vez de usar o patch acima.
 
 ### 2. Implantação da Infraestrutura via Kustomize
-Antes de aplicar, ajuste em `kustomization.yaml` (bloco `images`) a tag do kube-rbac-proxy para a versão do seu cluster: `oc version` mostra `Server Version: 4.N.x`, e a tag é `v4.N`.
 
+#### 2.1 Definir a imagem do kube-rbac-proxy
+O Pushgateway usa um sidecar kube-rbac-proxy. Em vez de baixar a imagem de um registry externo, use **a mesma que o próprio cluster já roda** no monitoramento (container `kube-rbac-proxy` do `node-exporter`). Ela é a versão Red Hat suportada, corresponde à versão do cluster e os nós já conseguem baixá-la, inclusive em cluster desconectado com mirror. Não precisa de credencial extra.
+
+1. Consulte a imagem e já separe o nome e o digest:
+
+   ```bash
+   IMG=$(oc -n openshift-monitoring get pod -l app.kubernetes.io/name=node-exporter \
+     -o jsonpath='{.items[0].spec.containers[?(@.name=="kube-rbac-proxy")].image}')
+   echo "    newName: ${IMG%@*}"; echo "    digest: ${IMG#*@}"
+   ```
+
+2. Coloque as duas linhas no bloco `images` do `kustomization.yaml`:
+
+   ```yaml
+   images:
+     - name: kube-rbac-proxy
+       newName: quay.io/openshift-release-dev/ocp-v4.0-art-dev
+       digest: sha256:<digest do comando acima>
+   ```
+
+3. Confira antes de aplicar. O container do proxy deve aparecer com `@sha256:…`:
+
+   ```bash
+   kubectl kustomize . | grep 'image:'
+   ```
+
+> **Depois de cada upgrade do OpenShift**, repita este passo e rode `oc apply -k .` de novo. O digest não muda sozinho, e o proxy só recebe as correções de segurança da versão nova quando o digest é atualizado.
+
+#### 2.2 Aplicar os manifestos
 Execute o comando abaixo na raiz do diretório para aplicar todos os manifestos:
 
 ```bash

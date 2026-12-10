@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 
 PROMETHEUS_IMAGEM="docker.io/prom/prometheus:v3.16.0"
 GITLEAKS_IMAGEM="ghcr.io/gitleaks/gitleaks:v8.30.1"
+KUBECONFORM_IMAGEM="ghcr.io/yannh/kubeconform:v0.6.7-alpine"
 falhas=()
 puladas=()
 
@@ -28,10 +29,10 @@ pular() {
 }
 
 kubeconform_validar() {
-  kubectl kustomize . | kubeconform -strict -summary \
+  kubectl kustomize . | "${kubeconform_cmd[@]}" -strict -summary \
     -schema-location default \
     -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
-    -skip ImageStream,BuildConfig
+    -skip ImageStream,BuildConfig -
 }
 
 container_runtime=""
@@ -41,6 +42,14 @@ for runtime in podman docker; do
     break
   fi
 done
+
+# kubeconform local ou, na falta dele, via container (lê os manifestos da entrada padrão)
+kubeconform_cmd=()
+if command -v kubeconform > /dev/null; then
+  kubeconform_cmd=(kubeconform)
+elif [[ -n ${container_runtime} ]]; then
+  kubeconform_cmd=("${container_runtime}" run --rm -i "${KUBECONFORM_IMAGEM}")
+fi
 
 # promtool local ou, na falta dele, via container
 promtool_cmd=()
@@ -113,13 +122,13 @@ fi
 etapa "L01 yamllint" yamllint .
 etapa "L02 ansible-lint" ansible-lint check-certs.yaml
 etapa "L03 kustomize build" sh -c 'kubectl kustomize . > /dev/null'
-etapa "M01-M02 manifestos (persistência do Pushgateway)" python3 tests/test_manifestos.py -v
-if command -v kubeconform > /dev/null; then
+etapa "M01-M04 manifestos (persistência, isolamento e RBAC do Pushgateway)" python3 tests/test_manifestos.py -v
+if [[ ${#kubeconform_cmd[@]} -gt 0 ]]; then
   etapa "L04 kubeconform" kubeconform_validar
 else
-  pular "L04 kubeconform" "kubeconform não instalado"
+  pular "L04 kubeconform" "kubeconform, podman ou docker não encontrados"
 fi
-etapa "P01-P30 testes do playbook" python3 tests/test_playbook.py -v
+etapa "P01-P32 testes do playbook" python3 tests/test_playbook.py -v
 if [[ ${#promtool_cmd[@]} -gt 0 ]]; then
   etapa "A01-A08 regras de alerta" alertas_validar
   etapa "D01-D02 consultas do dashboard" dashboard_validar

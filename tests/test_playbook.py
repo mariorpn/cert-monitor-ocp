@@ -8,9 +8,11 @@ Requer ansible-core, as collections de requirements.yml, cryptography e PyYAML (
 import base64
 import datetime
 import http.server
+import ipaddress
 import json
 import os
 import re
+import ssl
 import subprocess
 import tempfile
 import textwrap
@@ -88,24 +90,25 @@ def configmap(ns, nome, dados=None, binarios=None):
 # Execução do playbook
 # ---------------------------------------------------------------------------------------------
 class Pushgateway:
-    """Servidor HTTP local que registra (método, caminho, corpo) de cada requisição.
-    estado: resposta de GET /api/v1/metrics (dict, como a API do Pushgateway) ou um código HTTP de erro."""
+    """Servidor HTTP local que registra (método, caminho, corpo, headers) de cada requisição.
+    estado: resposta de GET /api/v1/metrics (dict, como a API do Pushgateway) ou um código HTTP de erro.
+    tls: (certificado, chave) para servir HTTPS, como o kube-rbac-proxy real."""
 
-    def __init__(self, estado=None):
+    def __init__(self, estado=None, tls=None):
         requisicoes = self.requisicoes = []
         estado = {'status': 'success', 'data': []} if estado is None else estado
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_PUT(self):
                 corpo = self.rfile.read(int(self.headers['Content-Length'])).decode()
-                requisicoes.append((self.command, self.path, corpo))
+                requisicoes.append((self.command, self.path, corpo, dict(self.headers)))
                 self.send_response(200)
                 self.end_headers()
 
             do_POST = do_PUT
 
             def do_GET(self):
-                requisicoes.append((self.command, self.path, ''))
+                requisicoes.append((self.command, self.path, '', dict(self.headers)))
                 if isinstance(estado, int):
                     self.send_response(estado)
                     self.end_headers()
@@ -121,7 +124,13 @@ class Pushgateway:
                 pass
 
         self.servidor = http.server.HTTPServer(('127.0.0.1', 0), Handler)
-        self.url = f'http://127.0.0.1:{self.servidor.server_port}'
+        esquema = 'http'
+        if tls:
+            contexto = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            contexto.load_cert_chain(*tls)
+            self.servidor.socket = contexto.wrap_socket(self.servidor.socket, server_side=True)
+            esquema = 'https'
+        self.url = f'{esquema}://127.0.0.1:{self.servidor.server_port}'
 
     def __enter__(self):
         threading.Thread(target=self.servidor.serve_forever, daemon=True).start()
@@ -155,10 +164,12 @@ class Resultado:
         return self.envios[0][2]
 
 
-def executar(secrets=(), configmaps=(), exclude='padrao', pushgateway_url=None, estado=None):
+def executar(secrets=(), configmaps=(), exclude='padrao', pushgateway_url=None, estado=None, tls=None,
+             token_file=None, ca_file=None):
     """Roda o playbook com os recursos informados. exclude: 'padrao' (configmap-exclude.yaml do repo),
     None (ConfigMap de exclusão ausente) ou um dict com o campo data. estado: o que o Pushgateway falso
-    devolve como varredura anterior (ver estado_api)."""
+    devolve como varredura anterior (ver estado_api). tls/token_file/ca_file: envio por HTTPS com token,
+    como no cluster; por padrão os arquivos apontam para caminhos inexistentes (sem token, CA do sistema)."""
     play = yaml.safe_load(PLAYBOOK.read_text())
     play[0]['tasks'] = [t for t in play[0]['tasks'] if 'kubernetes.core.k8s_info' not in t]
     if exclude == 'padrao':
@@ -170,13 +181,15 @@ def executar(secrets=(), configmaps=(), exclude='padrao', pushgateway_url=None, 
     variaveis = {'exclude_cm': exclude_cm,
                  'secrets_brutos': {'resources': list(secrets)},
                  'configmaps_brutos': {'resources': list(configmaps)}}
-    with tempfile.TemporaryDirectory() as tmp, Pushgateway(estado) as pg:
+    with tempfile.TemporaryDirectory() as tmp, Pushgateway(estado, tls) as pg:
         Path(tmp, 'play.yaml').write_text(yaml.safe_dump(play, allow_unicode=True, sort_keys=False))
         Path(tmp, 'vars.json').write_text(json.dumps(variaveis))
         env = dict(os.environ, PUSHGATEWAY_URL=pushgateway_url or pg.url,
                    PYTHONWARNINGS=python_warnings_do_cronjob(), ANSIBLE_NOCOLOR='1',
                    ANSIBLE_LOCALHOST_WARNING='False', ANSIBLE_INVENTORY_UNPARSED_WARNING='False',
-                   ANSIBLE_DEPRECATION_WARNINGS='False')
+                   ANSIBLE_DEPRECATION_WARNINGS='False',
+                   PUSHGATEWAY_TOKEN_FILE=str(token_file or Path(tmp, 'sem-token')),
+                   PUSHGATEWAY_CA_FILE=str(ca_file or Path(tmp, 'sem-ca')))
         inicio = time.monotonic()
         proc = subprocess.run(['ansible-playbook', 'play.yaml', '-e', '@vars.json'], cwd=tmp, env=env,
                               capture_output=True, text=True, timeout=600)
@@ -297,7 +310,7 @@ class CenarioPrincipal(unittest.TestCase):
         cls.series = interpretar(cls.r.payload)
 
     def test_P01_envio_put_no_grupo_do_job(self):
-        metodo, caminho, _ = self.r.envios[0]
+        metodo, caminho = self.r.envios[0][:2]
         self.assertEqual((metodo, caminho), ('PUT', '/metrics/job/cert_monitor'))
 
     def test_P02_formato_do_payload(self):
@@ -489,6 +502,81 @@ class Renovacao(unittest.TestCase):
         series = interpretar(r.payload)
         self.assertTrue(certificados(series, name='web'))
         self.assertEqual(renovados(series), [])
+
+
+def gerar_ca_e_servidor(diretorio, nome):
+    """CA de teste e certificado de servidor para 127.0.0.1 assinado por ela, como a service CA do OpenShift.
+    Devolve (arquivo da CA, arquivo do certificado, arquivo da chave)."""
+    agora = datetime.datetime.now(datetime.timezone.utc)
+    chave_ca = ec.generate_private_key(ec.SECP256R1())
+    nome_ca = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f'ca-{nome}')])
+    ca = (x509.CertificateBuilder().subject_name(nome_ca).issuer_name(nome_ca).public_key(chave_ca.public_key())
+          .serial_number(x509.random_serial_number()).not_valid_before(agora - datetime.timedelta(days=1))
+          .not_valid_after(agora + datetime.timedelta(days=1))
+          .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+          .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True, content_commitment=False,
+                                       key_encipherment=False, data_encipherment=False, key_agreement=False,
+                                       encipher_only=False, decipher_only=False), critical=True)
+          .add_extension(x509.SubjectKeyIdentifier.from_public_key(chave_ca.public_key()), critical=False)
+          .sign(chave_ca, hashes.SHA256()))
+    chave = ec.generate_private_key(ec.SECP256R1())
+    servidor = (x509.CertificateBuilder()
+                .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'pushgateway')]))
+                .issuer_name(nome_ca).public_key(chave.public_key()).serial_number(x509.random_serial_number())
+                .not_valid_before(agora - datetime.timedelta(days=1)).not_valid_after(agora + datetime.timedelta(days=1))
+                .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]),
+                               critical=False)
+                # Extensões exigidas pela verificação X.509 estrita do Python 3.13+
+                .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(chave_ca.public_key()), critical=False)
+                .add_extension(x509.SubjectKeyIdentifier.from_public_key(chave.public_key()), critical=False)
+                .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+                .sign(chave_ca, hashes.SHA256()))
+    arquivos = [Path(diretorio, f'{nome}-{sufixo}') for sufixo in ('ca.crt', 'tls.crt', 'tls.key')]
+    arquivos[0].write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+    arquivos[1].write_bytes(servidor.public_bytes(serialization.Encoding.PEM))
+    arquivos[2].write_bytes(chave.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                serialization.NoEncryption()))
+    return arquivos
+
+
+class EnvioSeguro(unittest.TestCase):
+    """Envio ao kube-rbac-proxy na frente do Pushgateway: token de ServiceAccount no header e TLS validado."""
+
+    TOKEN = 'token-de-teste-' + 'x' * 40  # fictício; não pode aparecer no log
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.token_file = Path(self.tmp.name, 'token')
+        self.token_file.write_text(self.TOKEN + '\n')  # o arquivo real termina com quebra de linha às vezes
+        self.recursos = [secret('app', 'web', {'tls.crt': Cert('web').pem})]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_P31_token_da_serviceaccount_no_header(self):
+        r = executar(self.recursos, token_file=self.token_file)
+        self.assertEqual(r.rc, 0, r.saida[-3000:])
+        metodos = {(metodo, headers.get('Authorization')) for metodo, _, _, headers in r.requisicoes}
+        self.assertEqual(metodos, {('GET', f'Bearer {self.TOKEN}'), ('PUT', f'Bearer {self.TOKEN}')})
+        self.assertNotIn(self.TOKEN, r.saida)
+        # Sem o arquivo de token (execução fora do cluster), nenhum header de autorização é enviado
+        r = executar(self.recursos)
+        self.assertEqual(r.rc, 0, r.saida[-3000:])
+        self.assertTrue(all('Authorization' not in headers for *_, headers in r.requisicoes))
+
+    def test_P32_tls_validado_com_a_ca_do_servico(self):
+        ca, cert, chave = gerar_ca_e_servidor(self.tmp.name, 'servico')
+        outra_ca, _, _ = gerar_ca_e_servidor(self.tmp.name, 'outra')
+        with self.subTest(ca='correta'):
+            r = executar(self.recursos, tls=(cert, chave), token_file=self.token_file, ca_file=ca)
+            self.assertEqual(r.rc, 0, r.saida[-3000:])
+            self.assertTrue(certificados(interpretar(r.payload), name='web'))
+            self.assertNotIn(self.TOKEN, r.saida)
+        with self.subTest(ca='errada'):
+            r = executar(self.recursos, tls=(cert, chave), token_file=self.token_file, ca_file=outra_ca)
+            self.assertNotEqual(r.rc, 0)
+            self.assertEqual(r.requisicoes, [])  # o handshake falha antes de qualquer requisição, token incluso
+            self.assertNotIn(self.TOKEN, r.saida)
 
 
 class Seguranca(unittest.TestCase):

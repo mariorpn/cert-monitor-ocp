@@ -5,7 +5,16 @@ resources:
   - manifestos-rbac-cronjob.yaml
   - configmap-exclude.yaml
   - pushgateway.yaml
+  - pushgateway-rbac.yaml
   - custom_alerts.yaml
   - build-config.yaml
 
 namespace: cert-monitor
+
+images:
+  # kube-rbac-proxy: a mesma imagem que o próprio cluster usa no monitoramento, fixada por digest.
+  # Como obter (README, passo 2.1); repita após cada upgrade do OpenShift:
+  # oc -n openshift-monitoring get pod -l app.kubernetes.io/name=node-exporter -o jsonpath='{.items[0].spec.containers[?(@.name=="kube-rbac-proxy")].image}{"\n"}'
+  - name: kube-rbac-proxy
+    newName: quay.io/openshift-release-dev/ocp-v4.0-art-dev
+    digest: sha256:<digest do comando acima>

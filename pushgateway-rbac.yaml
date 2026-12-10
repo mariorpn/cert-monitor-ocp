@@ -1,0 +1,91 @@
+---
+# Identidade do pod do Pushgateway. Usada só pelo kube-rbac-proxy para validar tokens (TokenReview) e
+# permissões (SubjectAccessReview).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pushgateway
+  namespace: cert-monitor
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cert-monitor-pushgateway-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+- kind: ServiceAccount
+  name: pushgateway
+  namespace: cert-monitor
+---
+# Identidade do Prometheus ao coletar o Pushgateway (UWM ou plataforma). O token fica num Secret porque o
+# ServiceMonitor não pode ler arquivos.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pushgateway-scraper
+  namespace: cert-monitor
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pushgateway-scraper-token
+  namespace: cert-monitor
+  annotations:
+    kubernetes.io/service-account.name: pushgateway-scraper
+type: kubernetes.io/service-account-token
+---
+# Recurso virtual "services/metrics" do Service pushgateway: o mesmo do resourceAttributes do kube-rbac-proxy
+# (pushgateway.yaml). get = GET (leitura), update = PUT (envio da varredura). Sem create/delete: POST e DELETE
+# são negados para todos.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pushgateway-escrita
+  namespace: cert-monitor
+rules:
+- apiGroups: [""]
+  resources: ["services/metrics"]
+  resourceNames: ["pushgateway"]
+  verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pushgateway-escrita
+  namespace: cert-monitor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pushgateway-escrita
+subjects:
+- kind: ServiceAccount
+  name: cert-monitor-sa
+  namespace: cert-monitor
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pushgateway-leitura
+  namespace: cert-monitor
+rules:
+- apiGroups: [""]
+  resources: ["services/metrics"]
+  resourceNames: ["pushgateway"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pushgateway-leitura
+  namespace: cert-monitor
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pushgateway-leitura
+subjects:
+- kind: ServiceAccount
+  name: pushgateway-scraper
+  namespace: cert-monitor
